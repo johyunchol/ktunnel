@@ -355,3 +355,61 @@ func assertOneAdmissionAndOneDenial(t *testing.T, errs []error, reason string) {
 		t.Fatalf("admitted=%d denied=%d errors=%v", admitted, denied, errs)
 	}
 }
+
+func TestOwnerKillLeavesTokenUsableButBlocksTheKilledRun(t *testing.T) {
+	st, user, session := proxyTestStore(t, filepath.Join(t.TempDir(), "kill.db"), "alice", 5)
+	defer st.Close()
+	if err := st.TouchSession(session.ID, "run-1"); err != nil {
+		t.Fatal(err)
+	}
+	other, err := st.CreateUser("bob", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.KillSessionForUser(session.ID, other.ID); err != ErrNotFound {
+		t.Fatalf("another user's kill: err=%v, want ErrNotFound", err)
+	}
+	if got, _ := st.Session(session.ID); got.Killed {
+		t.Fatal("another user killed the session")
+	}
+
+	if err := st.KillSessionForUser(session.ID, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.Session(session.ID)
+	if err != nil || !got.Killed || got.KilledBy != KilledByOwner {
+		t.Fatalf("session=%+v err=%v", got, err)
+	}
+	var kickedUntil int64
+	if err := st.db.QueryRow(`SELECT kicked_until FROM tokens WHERE id = ?`, session.TokenID).Scan(&kickedUntil); err != nil || kickedUntil != 0 {
+		t.Fatalf("owner kill set a token cooldown: kicked_until=%d err=%v", kickedUntil, err)
+	}
+	if by, killed := st.KilledRun(session.TokenID, "run-1"); !killed || by != KilledByOwner {
+		t.Fatalf("KilledRun=%q,%v", by, killed)
+	}
+	if _, killed := st.KilledRun(session.TokenID, "run-2"); killed {
+		t.Fatal("an unrelated run is blocked")
+	}
+	if _, killed := st.KilledRun(session.TokenID, ""); killed {
+		t.Fatal("a first login without a run id is blocked")
+	}
+}
+
+func TestAdminKillSetsCooldownAndIsNotRelabelledByOwner(t *testing.T) {
+	st, user, session := proxyTestStore(t, filepath.Join(t.TempDir(), "kick.db"), "alice", 5)
+	defer st.Close()
+	if err := st.KillSession(session.ID); err != nil {
+		t.Fatal(err)
+	}
+	var kickedUntil int64
+	if err := st.db.QueryRow(`SELECT kicked_until FROM tokens WHERE id = ?`, session.TokenID).Scan(&kickedUntil); err != nil || kickedUntil <= time.Now().Unix() {
+		t.Fatalf("admin kill set no cooldown: kicked_until=%d err=%v", kickedUntil, err)
+	}
+	if err := st.KillSessionForUser(session.ID, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.Session(session.ID); got.KilledBy != KilledByAdmin {
+		t.Fatalf("killed_by=%q, want admin", got.KilledBy)
+	}
+}

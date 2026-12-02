@@ -849,3 +849,91 @@ func TestPasswordLengthBoundaries(t *testing.T) {
 		t.Fatal("73 bcrypt bytes accepted")
 	}
 }
+
+// liveTunnel gives user one connected client with one open tunnel.
+func liveTunnel(t *testing.T, s *Server, user *store.User, subdomain string) *store.Session {
+	t.Helper()
+	if e := s.st.SetServerInfo(store.ServerInfo{Addr: "relay", Port: 7000, Domain: "example.com"}); e != nil {
+		t.Fatal(e)
+	}
+	_, tok, e := s.st.IssueToken(user.ID, "device")
+	if e != nil {
+		t.Fatal(e)
+	}
+	sess, e := s.st.CreateSession(user.ID, tok.ID, "host", "linux", "amd64", "198.51.100.7")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = s.st.AdmitProxy(sess.ID, "run-"+subdomain, subdomain, "http", subdomain, 0); e != nil {
+		t.Fatal(e)
+	}
+	return sess
+}
+
+func TestUserClosesOwnTunnelWithoutLosingTheToken(t *testing.T) {
+	s := newTestServer(t, "admin-password")
+	alice := addWebUser(t, s, "alice", "alice-password", false)
+	sess := liveTunnel(t, s, alice, "mine")
+	c, web := loginSession(t, s, "alice", "alice-password")
+	killPath := "/me/sessions/" + strconv.FormatInt(sess.ID, 10) + "/kill"
+
+	if page := request(s, http.MethodGet, "/me", c, nil); !strings.Contains(page.Body.String(), `action="`+killPath+`"`) {
+		t.Fatalf("/me has no close control for the tunnel: %s", page.Body.String())
+	}
+	if w := request(s, http.MethodPost, killPath, c, url.Values{"csrf": {web.csrf}}); w.Code != http.StatusSeeOther {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	got, e := s.st.Session(sess.ID)
+	if e != nil || !got.Killed || got.KilledBy != store.KilledByOwner {
+		t.Fatalf("session=%+v err=%v", got, e)
+	}
+	plain, _, e := s.st.IssueToken(alice.ID, "second")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, _, e = s.st.Authenticate(plain); e != nil {
+		t.Fatalf("account locked out after closing own tunnel: %v", e)
+	}
+}
+
+func TestUserCannotCloseAnotherUsersTunnel(t *testing.T) {
+	s := newTestServer(t, "admin-password")
+	addWebUser(t, s, "alice", "alice-password", false)
+	bob := addWebUser(t, s, "bob", "bobby-password", false)
+	sess := liveTunnel(t, s, bob, "bobs")
+	c, web := loginSession(t, s, "alice", "alice-password")
+
+	w := request(s, http.MethodPost, "/me/sessions/"+strconv.FormatInt(sess.ID, 10)+"/kill", c, url.Values{"csrf": {web.csrf}})
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status=%d", w.Code)
+	}
+	// The administrator's route must stay closed to ordinary users too.
+	w = request(s, http.MethodPost, "/sessions/"+strconv.FormatInt(sess.ID, 10)+"/kill", c, url.Values{"csrf": {web.csrf}})
+	if got, _ := s.st.Session(sess.ID); got.Killed {
+		t.Fatalf("another user's tunnel was closed (admin route status=%d)", w.Code)
+	}
+}
+
+func TestAdminClosesTunnelFromTunnelTable(t *testing.T) {
+	s := newTestServer(t, "admin-password")
+	alice := addWebUser(t, s, "alice", "alice-password", false)
+	sess := liveTunnel(t, s, alice, "shown")
+	c, web := loginSession(t, s, "admin", "admin-password")
+	killPath := "/sessions/" + strconv.FormatInt(sess.ID, 10) + "/kill"
+
+	page := request(s, http.MethodGet, "/", c, nil).Body.String()
+	start, end := strings.Index(page, "<h2>실행 중인 터널</h2>"), strings.Index(page, "<h2>연결된 클라이언트</h2>")
+	if start < 0 || end < start {
+		t.Fatalf("dashboard sections not found: %s", page)
+	}
+	tunnels := page[start:end]
+	if !strings.Contains(tunnels, `action="`+killPath+`"`) {
+		t.Fatalf("tunnel table has no close control: %s", tunnels)
+	}
+	if w := request(s, http.MethodPost, killPath, c, url.Values{"csrf": {web.csrf}}); w.Code != http.StatusSeeOther {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	if got, _ := s.st.Session(sess.ID); !got.Killed || got.KilledBy != store.KilledByAdmin {
+		t.Fatalf("session=%+v", got)
+	}
+}

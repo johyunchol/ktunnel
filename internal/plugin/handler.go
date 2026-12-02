@@ -201,6 +201,18 @@ func (h *Handler) login(raw json.RawMessage, r *http.Request) response {
 		return reject(err.Error())
 	}
 
+	// frpc keeps its run id across reconnects. A process whose session was
+	// killed must not log straight back in, or the kill would undo itself.
+	if runID := str(content["run_id"]); runID != "" {
+		if !boundedText(runID, maxRunIDBytes, false) {
+			return reject("invalid login metadata")
+		}
+		if killedBy, killed := h.Store.KilledRun(tok.ID, runID); killed {
+			h.logf("login rejected from %v: run was terminated", content["client_address"])
+			return reject(killReason(killedBy))
+		}
+	}
+
 	sess, err := h.Store.CreateSession(user.ID, tok.ID,
 		str(content["hostname"]), str(content["os"]), str(content["arch"]), str(content["client_address"]))
 	if err != nil {
@@ -234,18 +246,32 @@ func (h *Handler) session(u userInfo) (*store.Session, string) {
 	if err != nil {
 		return nil, "session not recognised - reconnect"
 	}
-	if sess.Killed || !sess.EndedAt.IsZero() {
-		return nil, "session terminated by administrator"
-	}
 	tok, err := h.Store.Token(sess.TokenID)
 	if err != nil || !tok.Active() {
-		return nil, "token has been revoked"
+		return nil, store.ReasonTokenRevoked
 	}
 	user, err := h.Store.User(sess.UserID)
 	if err != nil || user.Disabled {
-		return nil, "account is disabled"
+		return nil, store.ReasonAccountDisabled
+	}
+	if sess.Killed {
+		return nil, killReason(sess.KilledBy)
+	}
+	if !sess.EndedAt.IsZero() {
+		// Expired after missed heartbeats, not ended by anyone: the client
+		// should log in again rather than give up.
+		return nil, "session expired - reconnect"
 	}
 	return sess, ""
+}
+
+// killReason is what a killed client is told. The client stops for good on
+// these, so they are only used for a deliberate kill.
+func killReason(killedBy string) string {
+	if killedBy == store.KilledByOwner {
+		return store.ReasonKilledByOwner
+	}
+	return store.ReasonKilledByAdmin
 }
 
 func (h *Handler) newProxy(raw json.RawMessage) response {

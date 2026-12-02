@@ -82,6 +82,7 @@ type Session struct {
 	LastSeenAt time.Time
 	EndedAt    time.Time
 	Killed     bool
+	KilledBy   string // KilledByAdmin, KilledByOwner, or "" (token revoked)
 }
 
 type Proxy struct {
@@ -149,7 +150,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   started_at   INTEGER NOT NULL,
   last_seen_at INTEGER NOT NULL,
   ended_at     INTEGER,
-  killed       INTEGER NOT NULL DEFAULT 0
+  killed       INTEGER NOT NULL DEFAULT 0,
+  killed_by    TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS proxies (
   id          INTEGER PRIMARY KEY,
@@ -193,6 +195,7 @@ func Open(path string) (*Store, error) {
 		`ALTER TABLE users ADD COLUMN web_password_hash TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE users ADD COLUMN password_change_required INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE users ADD COLUMN web_auth_version INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE sessions ADD COLUMN killed_by TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			db.Close()
@@ -570,21 +573,21 @@ func (s *Store) Authenticate(plaintext string) (*Token, *User, error) {
 		return nil, nil, err
 	}
 	if !tok.Active() {
-		return nil, nil, errors.New("token has been revoked")
+		return nil, nil, errors.New(ReasonTokenRevoked)
 	}
 	// A kill is a kick, not a revoke: the client is refused for a cooldown so
 	// that frpc's automatic reconnect does not immediately undo it.
 	var kickedUntil int64
 	_ = s.db.QueryRow(`SELECT kicked_until FROM tokens WHERE id = ?`, tok.ID).Scan(&kickedUntil)
 	if remaining := kickedUntil - now(); remaining > 0 {
-		return nil, nil, fmt.Errorf("disconnected by administrator - try again in %d min", remaining/60+1)
+		return nil, nil, fmt.Errorf(ReasonKickCooldown+" - try again in %d min", remaining/60+1)
 	}
 	u, err := s.User(tok.UserID)
 	if err != nil {
 		return nil, nil, err
 	}
 	if u.Disabled {
-		return nil, nil, errors.New("account is disabled")
+		return nil, nil, errors.New(ReasonAccountDisabled)
 	}
 	_, _ = s.db.Exec(`UPDATE tokens SET last_used_at = ? WHERE id = ?`, now(), tok.ID)
 	return tok, u, nil
@@ -709,7 +712,7 @@ func (s *Store) Reservations(userID int64) ([]Reservation, error) {
 // ---------- sessions ----------
 
 const sessionCols = `s.id, s.user_id, u.name, s.token_id, t.label, s.run_id, s.hostname, s.os, s.arch,
-                     s.client_addr, s.started_at, s.last_seen_at, s.ended_at, s.killed`
+                     s.client_addr, s.started_at, s.last_seen_at, s.ended_at, s.killed, s.killed_by`
 
 func scanSession(r interface{ Scan(...any) error }) (*Session, error) {
 	var x Session
@@ -717,7 +720,7 @@ func scanSession(r interface{ Scan(...any) error }) (*Session, error) {
 	var ended sql.NullInt64
 	var killed int
 	if err := r.Scan(&x.ID, &x.UserID, &x.UserName, &x.TokenID, &x.TokenLabel, &x.RunID, &x.Hostname, &x.OS, &x.Arch,
-		&x.ClientAddr, &started, &seen, &ended, &killed); err != nil {
+		&x.ClientAddr, &started, &seen, &ended, &killed, &x.KilledBy); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -754,12 +757,32 @@ func (s *Store) TouchSession(id int64, runID string) error {
 	return err
 }
 
-// KickCooldown is how long a killed session's token is refused at login, so
-// the client's automatic reconnect cannot undo the kill.
+// Who ended a session. An empty value on a killed session means its token was
+// revoked.
+const (
+	KilledByAdmin = "admin"
+	KilledByOwner = "owner"
+)
+
+// Reasons the relay gives a client for refusing it for good. The ktunnel
+// client matches on these to stop instead of reconnecting, so changing the
+// wording is a protocol change.
+const (
+	ReasonKilledByAdmin   = "session terminated by administrator"
+	ReasonKilledByOwner   = "tunnel closed from the web portal"
+	ReasonTokenRevoked    = "token has been revoked"
+	ReasonAccountDisabled = "account is disabled"
+	ReasonKickCooldown    = "disconnected by administrator"
+)
+
+// KickCooldown is how long a token is refused at login after an administrator
+// kills one of its sessions, so the device cannot simply start a new tunnel.
 const KickCooldown = 5 * time.Minute
 
+// KillSession is the administrator's kick: the session is cut off at its next
+// heartbeat and its token is refused for KickCooldown.
 func (s *Store) KillSession(id int64) error {
-	res, err := s.db.Exec(`UPDATE sessions SET killed = 1 WHERE id = ? AND ended_at IS NULL`, id)
+	res, err := s.db.Exec(`UPDATE sessions SET killed = 1, killed_by = ? WHERE id = ? AND ended_at IS NULL`, KilledByAdmin, id)
 	if err != nil {
 		return err
 	}
@@ -769,6 +792,35 @@ func (s *Store) KillSession(id int64) error {
 	_, err = s.db.Exec(`UPDATE tokens SET kicked_until = ? WHERE id = (SELECT token_id FROM sessions WHERE id = ?)`,
 		time.Now().Add(KickCooldown).Unix(), id)
 	return err
+}
+
+// KillSessionForUser ends a session only when it belongs to userID. The
+// ownership predicate is kept in SQL to prevent IDOR mistakes in callers.
+// Closing your own tunnel is not a kick: the token stays usable, and only the
+// process behind this session is refused (see KilledRun).
+func (s *Store) KillSessionForUser(id, userID int64) error {
+	res, err := s.db.Exec(`UPDATE sessions SET killed_by = CASE WHEN killed = 1 THEN killed_by ELSE ? END, killed = 1
+		WHERE id = ? AND user_id = ? AND ended_at IS NULL`, KilledByOwner, id, userID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// KilledRun reports whether a client process, identified by the run id frps
+// assigned to it, had a session killed on this token. frpc keeps its run id
+// across reconnects, so refusing it stops the killed process from logging
+// straight back in without locking out the rest of the token.
+func (s *Store) KilledRun(tokenID int64, runID string) (killedBy string, killed bool) {
+	if runID == "" {
+		return "", false
+	}
+	err := s.db.QueryRow(`SELECT killed_by FROM sessions WHERE token_id = ? AND run_id = ? AND killed = 1
+		ORDER BY id DESC LIMIT 1`, tokenID, runID).Scan(&killedBy)
+	return killedBy, err == nil
 }
 
 func (s *Store) EndSession(id int64) error {

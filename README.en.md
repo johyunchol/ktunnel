@@ -146,6 +146,9 @@ then they can issue and revoke only their own tunnel tokens and view only their
 own connections and reserved addresses. A newly issued token is shown once;
 the user saves it through the hidden prompt from `ktunnel login`.
 
+A running tunnel can be closed remotely from the portal's tunnel list.
+Administrators can close any tunnel, users only their own.
+
 The production portal hostname is `https://ktunnel.kkensu.com`. Keep the old
 `tunnel-admin.kkensu.com` hostname as a permanent redirect; see
 [`server/nginx-dashboard.conf`](server/nginx-dashboard.conf).
@@ -159,9 +162,15 @@ What is enforced on every tunnel:
 - `tcp` tunnels stay inside the configured remote-port window
 - the user's concurrent-tunnel limit
 
-Revoking, disabling or killing takes effect at the client's next heartbeat
-(30 s). frpc would normally reconnect straight away, so `ktunnel` exits with a
-message instead, and a kill also refuses that token for five minutes.
+Revoking a token, disabling an account or closing a tunnel takes effect at the
+client's next heartbeat (30 s). frpc would normally reconnect straight away, so
+`ktunnel` prints the relay's reason and exits at once instead, and the closed
+process cannot reconnect. The local service it was exposing keeps running.
+
+- A user closing their own tunnel closes only that tunnel; the token can be
+  used again immediately.
+- An administrator's kill (portal or `ktunneld kill`) also refuses that token
+  for five minutes.
 
 Setup is in [server/README.md](server/README.md) — the wildcard certificate via
 DNS-01, frps, the nginx wildcard vhost (with the Synology DSM workaround), and

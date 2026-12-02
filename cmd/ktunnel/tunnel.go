@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 	"time"
 
@@ -11,6 +13,7 @@ import (
 	"github.com/fatedier/frp/pkg/config/source"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/util/log"
+	golog "github.com/fatedier/golib/log"
 	"github.com/johyunchol/ktunnel/internal/store"
 )
 
@@ -29,6 +32,58 @@ func (t Tunnel) PublicURL(cfg *Config) string {
 		return fmt.Sprintf("%s:%d", cfg.ServerAddr, t.RemotePort)
 	}
 	return fmt.Sprintf("https://%s.%s", t.Name, cfg.Domain)
+}
+
+// heartbeatInterval is how often, in seconds, the relay gets to re-check the
+// session. It bounds how long a revoked token or a closed tunnel stays up.
+var heartbeatInterval int64 = 30
+
+// terminalReasons are the relay's answers that mean "stop, do not reconnect".
+var terminalReasons = []string{
+	store.ReasonKilledByAdmin,
+	store.ReasonKilledByOwner,
+	store.ReasonKickCooldown,
+	store.ReasonTokenRevoked,
+	store.ReasonAccountDisabled,
+}
+
+// terminalReason extracts the relay's reason from an frp log line, or returns
+// "" when the line is ordinary chatter.
+func terminalReason(line string) string {
+	for _, reason := range terminalReasons {
+		if i := strings.Index(line, reason); i >= 0 {
+			rest := line[i:]
+			if end := strings.IndexAny(rest, "\r\n\x1b"); end >= 0 {
+				rest = rest[:end]
+			}
+			return strings.TrimSpace(rest)
+		}
+	}
+	return ""
+}
+
+// reasonWatcher sits in front of frp's log output. frp reports why the relay
+// refused a heartbeat or a reconnect only by logging it, and then retries
+// forever; this is the one place the reason can be picked up. Lines carrying
+// a terminal reason are swallowed because Run reports them itself.
+type reasonWatcher struct {
+	out     io.Writer
+	reasons chan string
+}
+
+func newReasonWatcher(out io.Writer) *reasonWatcher {
+	return &reasonWatcher{out: out, reasons: make(chan string, 1)}
+}
+
+func (w *reasonWatcher) Write(p []byte) (int, error) {
+	if reason := terminalReason(string(p)); reason != "" {
+		select {
+		case w.reasons <- reason:
+		default: // the first reason is the one that matters
+		}
+		return len(p), nil
+	}
+	return w.out.Write(p)
 }
 
 // Run connects to frps and serves the tunnel until ctx is cancelled.
@@ -67,8 +122,8 @@ func (t Tunnel) Run(ctx context.Context, cfg *Config, verbose bool, onReady func
 			// frp disables heartbeats when TCP multiplexing is on (the
 			// default) and relies on yamux keepalives instead. We need the
 			// Ping hook to fire so that revoked tokens are cut off promptly.
-			HeartbeatInterval: 30,
-			HeartbeatTimeout:  90,
+			HeartbeatInterval: heartbeatInterval,
+			HeartbeatTimeout:  3 * heartbeatInterval,
 		},
 	}
 	common.Log.Level = "warn"
@@ -81,6 +136,9 @@ func (t Tunnel) Run(ctx context.Context, cfg *Config, verbose bool, onReady func
 	// frp logs at info level by default; without this the connection chatter
 	// drowns out the one line the user actually wants (the URL).
 	log.InitLogger(common.Log.To, common.Log.Level, int(common.Log.MaxDays), common.Log.DisablePrintColor)
+	watcher := newReasonWatcher(os.Stdout)
+	log.Logger = log.Logger.WithOptions(golog.WithOutput(
+		golog.NewConsoleWriter(golog.ConsoleConfig{Colorful: !common.Log.DisablePrintColor}, watcher)))
 
 	base := v1.ProxyBaseConfig{
 		Name: t.Name,
@@ -127,8 +185,9 @@ func (t Tunnel) Run(ctx context.Context, cfg *Config, verbose bool, onReady func
 
 	// Once live, frpc reconnects on its own after any drop and never gives
 	// up - even when the relay is refusing it because the token was revoked
-	// or an administrator disconnected the session. A brief outage is
-	// tolerated; anything longer than lostAfter means the session is gone.
+	// or the session was closed from the portal. When the relay says so, stop
+	// at once with its reason. Otherwise a brief outage is tolerated; anything
+	// longer than lostAfter means the session is gone.
 	const lostAfter = 15 * time.Second
 
 	ticker := time.NewTicker(300 * time.Millisecond)
@@ -139,6 +198,13 @@ func (t Tunnel) Run(ctx context.Context, cfg *Config, verbose bool, onReady func
 		select {
 		case err := <-runErr:
 			return err
+		case reason := <-watcher.reasons:
+			if !announced {
+				continue // a refused first login is reported through runErr
+			}
+			cancel()
+			<-runErr
+			return fmt.Errorf("tunnel closed by the relay: %s", reason)
 		case <-ticker.C:
 			st, ok := svc.StatusExporter().GetProxyStatus(t.Name)
 			running := ok && st.Phase == cproxy.ProxyPhaseRunning
@@ -156,7 +222,7 @@ func (t Tunnel) Run(ctx context.Context, cfg *Config, verbose bool, onReady func
 			case announced && time.Since(lastRunning) > lostAfter:
 				cancel()
 				<-runErr
-				return fmt.Errorf("connection to the relay was lost - the token may have been revoked, the session disconnected by an administrator, or the relay is down")
+				return fmt.Errorf("connection to the relay was lost - the relay may be down or unreachable")
 			}
 		}
 	}

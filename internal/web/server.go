@@ -197,6 +197,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("GET /me", s.userOnly(s.me))
 	m.HandleFunc("POST /me/tokens", s.userOnly(s.myTokenIssue))
 	m.HandleFunc("POST /me/tokens/{id}/revoke", s.userOnly(s.myTokenRevoke))
+	m.HandleFunc("POST /me/sessions/{id}/kill", s.userOnly(s.mySessionKill))
 	m.HandleFunc("GET /account", s.userOnly(s.account))
 	m.HandleFunc("POST /account/password", s.userOnly(s.userPasswordChange))
 	m.HandleFunc("/", s.notFound)
@@ -881,7 +882,7 @@ func (s *Server) sessionKill(w http.ResponseWriter, r *http.Request) {
 	if e == nil {
 		s.st.Audit(sess.UserID, "session.kill", fmt.Sprintf("%s (%s), 관리자 종료", sess.Hostname, sess.ClientAddr))
 	}
-	redirectMsg(w, r, "/", "연결이 다음 확인 주기(최대 30초)에 종료됩니다.", e)
+	redirectMsg(w, r, "/", "연결이 다음 확인 주기(최대 30초)에 종료됩니다. 해당 토큰은 5분간 다시 연결할 수 없습니다.", e)
 }
 func (s *Server) audit(w http.ResponseWriter, r *http.Request) {
 	d := s.base(r, "감사 로그")
@@ -982,6 +983,28 @@ func (s *Server) myTokenRevoke(w http.ResponseWriter, r *http.Request) {
 	}
 	s.st.Audit(sess.userID, "token.revoke", "사용자 직접 폐기")
 	redirectMsg(w, r, "/me", "토큰을 폐기했습니다.", nil)
+}
+
+// mySessionKill closes one of the caller's own tunnels. Unlike the
+// administrator's kick it leaves the token usable.
+func (s *Server) mySessionKill(w http.ResponseWriter, r *http.Request) {
+	sess, _ := s.currentSession(r)
+	id, e := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if e != nil {
+		s.notFound(w, r)
+		return
+	}
+	target, e := s.st.Session(id)
+	if e != nil || target.UserID != sess.userID {
+		s.notFound(w, r)
+		return
+	}
+	if e = s.st.KillSessionForUser(id, sess.userID); e != nil {
+		s.notFound(w, r)
+		return
+	}
+	s.st.Audit(sess.userID, "session.kill", fmt.Sprintf("%s (%s), 사용자 직접 종료", target.Hostname, target.ClientAddr))
+	redirectMsg(w, r, "/me", "터널이 다음 확인 주기(최대 30초)에 종료됩니다.", nil)
 }
 func (s *Server) account(w http.ResponseWriter, r *http.Request) {
 	s.render(w, "account", s.base(r, "계정 설정"))
