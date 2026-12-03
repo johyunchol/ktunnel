@@ -23,6 +23,12 @@ services:
         bind:
           create_host_path: false
       - type: bind
+        source: ./404.html
+        target: /etc/frp/404.html
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
         source: ./relay-tls.pem
         target: /run/secrets/relay-tls.pem
         read_only: true

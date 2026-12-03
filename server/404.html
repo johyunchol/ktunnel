@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<!--
+  frps serves this page (custom404Page) for any tunnel hostname it cannot
+  answer: no tunnel is open at that name, or the tunnel is open but the
+  service behind it did not respond. frps sends it as text/html without a
+  charset, so the meta charset below must stay first. It is read from disk on
+  every request: edits apply without restarting frps. Keep it self-contained;
+  nothing else is served from tunnel hostnames.
+-->
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#132238">
+<title>연결할 수 없는 주소 · ktunnel</title>
+<style>
+  :root {
+    --navy: #132238; --ink: #182336; --muted: #64748b; --line: #dce4ef;
+    --cloud: #f4f7fb; --white: #ffffff; --blue: #1f5eff;
+    --font-sans: Aptos, "Segoe UI", "Noto Sans KR", system-ui, sans-serif;
+    --font-mono: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; min-height: 100%; }
+  body {
+    display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 24px;
+    background: var(--cloud); color: var(--ink);
+    font: 16px/1.6 var(--font-sans); -webkit-font-smoothing: antialiased;
+    word-break: keep-all; overflow-wrap: break-word;
+  }
+  main {
+    width: 100%; max-width: 520px; padding: 40px 36px 32px;
+    background: var(--white); border: 1px solid var(--line); border-radius: 14px;
+    box-shadow: 0 8px 28px rgba(19, 34, 56, 0.07);
+  }
+  .mark { display: block; width: 56px; height: 56px; margin-bottom: 20px; }
+  .mark path { fill: none; stroke: var(--navy); stroke-width: 2.2; stroke-linecap: round; stroke-dasharray: 2.5 3.5; }
+  .mark circle { fill: var(--navy); }
+  .mark circle.off { fill: var(--white); stroke: var(--muted); stroke-width: 1.8; }
+  .code { margin: 0 0 6px; color: var(--muted); font: 600 13px/1 var(--font-mono); letter-spacing: 0.06em; }
+  h1 { margin: 0 0 12px; font-size: 24px; line-height: 1.35; letter-spacing: -0.01em; color: var(--navy); }
+  .host {
+    display: inline-block; max-width: 100%; margin: 0 0 20px; padding: 4px 10px;
+    border-radius: 6px; background: var(--cloud); border: 1px solid var(--line);
+    font: 14px/1.5 var(--font-mono); overflow-wrap: anywhere;
+  }
+  .host:empty { display: none; }
+  p { margin: 0 0 12px; }
+  ul { margin: 0 0 24px; padding-left: 20px; color: var(--muted); }
+  li + li { margin-top: 4px; }
+  footer { padding-top: 16px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; }
+  @media (max-width: 480px) { main { padding: 32px 22px 24px; } h1 { font-size: 21px; } }
+</style>
+</head>
+<body>
+<main>
+  <svg class="mark" viewBox="2 5 32 26" aria-hidden="true">
+    <path d="M8 10h8a5 5 0 0 1 5 5v6a5 5 0 0 0 5 5h2"></path>
+    <circle cx="7" cy="10" r="3"></circle>
+    <circle class="off" cx="29" cy="26" r="3"></circle>
+  </svg>
+  <p class="code">404</p>
+  <h1>지금은 이 주소에 연결할 수 없습니다</h1>
+  <p class="host" id="host"></p>
+  <p>이 주소로 공개된 서비스가 현재 응답하지 않습니다.</p>
+  <ul>
+    <li>서비스를 공개하던 터널이 종료되었거나 아직 열리지 않았을 수 있습니다.</li>
+    <li>터널은 열려 있지만 그 뒤의 서비스가 꺼져 있을 수 있습니다.</li>
+    <li>주소에 오타가 없는지 확인해 주세요.</li>
+  </ul>
+  <p>잠시 후 다시 시도하거나, 주소를 알려 준 분께 문의해 주세요.</p>
+  <footer>ktunnel</footer>
+</main>
+<script>document.getElementById("host").textContent = location.hostname;</script>
+</body>
+</html>

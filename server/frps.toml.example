@@ -3,6 +3,12 @@ bindPort = 7000            # control channel (must be reachable from the interne
 vhostHTTPPort = 18080      # plain HTTP; the TLS-terminating proxy forwards here
 subdomainHost = "example.com"
 
+# Shown for a tunnel hostname with no open tunnel, or whose service did not
+# respond, instead of frp's own "powered by frp" page. Mounted read-only by
+# docker-compose.yml; frps re-reads it on every request, so edits to 404.html
+# apply without a restart. A missing file falls back to frp's page.
+custom404Page = "/etc/frp/404.html"
+
 # The control channel is TLS-only. Use a full chain whose leaf certificate
 # covers the hostname encoded into kt2 tokens (normally relay.example.com).
 # Never commit the private key. The helper writes a combined 0600 PEM so the

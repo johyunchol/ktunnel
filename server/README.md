@@ -153,6 +153,15 @@ read-only root filesystem, all capabilities dropped, and
 read-only bind mounts, and missing host files cause startup to fail instead of
 being silently created as directories.
 
+[`404.html`](404.html) replaces frp's "powered by frp" page. frps shows it for
+a tunnel hostname with no open tunnel and also when a tunnel is open but the
+service behind it does not respond, so its wording covers both. It is a
+read-only bind mount like the configuration, so it must exist before Compose
+recreates frps; `custom404Page` in `frps.toml` points at it. frps re-reads the
+file on every request: edit it in place and the change is live without a
+restart. Keep it self-contained (inline CSS, no external assets) and keep
+`<meta charset="utf-8">` first, because frps sends it without a charset.
+
 The account running `reload-nginx-if-cert-changed.sh` must own the server
 directory and match `FRPS_UID`/`FRPS_GID`; this keeps the combined 0600 PEM
 readable by frps without running the container as root. Do not run the renewal
